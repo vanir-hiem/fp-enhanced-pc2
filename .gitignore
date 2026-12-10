@@ -1,0 +1,6 @@
+# Never commit game files or unpacked game scripts
+*.ovs
+_scratch/
+unpacked/
+build/
+*.zip
