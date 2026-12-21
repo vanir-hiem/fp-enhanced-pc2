@@ -27,8 +27,12 @@ local type = global.type
 local string = global.string
 local math = global.math
 local setmetatable = global.setmetatable
+local require = global.require
+
+local Collision = require("fpenhanced.collision")
 
 local Movement = {}
+Movement.bStepHookFailed = false
 
 -- Tuned values. Game defaults are in the comments.
 -- Speeds are metres per second. Jump height = JumpVelocityY^2 / (2 x gravity).
@@ -42,7 +46,7 @@ Movement.tTuning = {
 }
 
 Movement.bApplyTuning = true
-Movement.bShowReadout = false -- test builds only
+Movement.bShowReadout = false -- test builds only (release: false)
 
 -- While you are in the air (after a jump or a fall), path edges no longer
 -- hold you back: you land on whatever walkable surface is below you.
@@ -118,24 +122,49 @@ local function SidewaysDistance(vA, vB)
     return (vA:WithY(0) - vB:WithY(0)):Length()
 end
 
-local function MakeAirVolumes(tRealVolumes)
+-- Builds a stand-in for the game's "volumes" API for one movement step.
+-- The game calls SnapPositionToNavPart(current + input) to find your next
+-- spot. We get in first: walls cut the move short (fpenhanced.collision),
+-- then the air rules below, then the "don't change floors" check.
+local function MakeStepVolumes(tRealVolumes, tWorldAPIs, tStep)
     local tProxy = {}
     tProxy.SnapPositionToNavPart = function(_self, vTarget, ...)
-        local vSnap, tSnapPart = tRealVolumes:SnapPositionToNavPart(vTarget, ...)
-        local bOverSurface = false
-        if vSnap ~= nil then
-            local bOk, nDist = pcall(SidewaysDistance, vSnap, vTarget)
-            bOverSurface = (not bOk) or nDist <= Movement.nEdgePullDistance
+        -- 1. Walls
+        if tStep.vCurrent ~= nil then
+            local bOk, vResolved = pcall(Collision.Resolve, tWorldAPIs, tStep.vFeet, vTarget:WithY(tStep.vFeet:GetY()))
+            if bOk and vResolved ~= nil then
+                vTarget = vResolved:WithY(vTarget:GetY())
+            elseif not bOk then
+                Collision.NoteError(vResolved)
+            end
         end
-        if bOverSurface then
+
+        local vSnap, tSnapPart = tRealVolumes:SnapPositionToNavPart(vTarget, ...)
+
+        -- 2. In the air: over a gap, look straight down instead of being
+        -- pulled back to the edge.
+        if tStep.bAir then
+            local bOverSurface = false
+            if vSnap ~= nil then
+                local bOk, nDist = pcall(SidewaysDistance, vSnap, vTarget)
+                bOverSurface = (not bOk) or nDist <= Movement.nEdgePullDistance
+            end
+            if not bOverSurface then
+                local bOk, tPart, vHit = pcall(function()
+                    local vDown = vTarget - vTarget:WithY(vTarget:GetY() + 1) -- (0, -1, 0)
+                    return tRealVolumes:GetNavPartFromRay(vTarget, vDown)
+                end)
+                if bOk and vHit ~= nil and tPart ~= nil then
+                    return vTarget:WithY(vHit:GetY()), tPart
+                end
+            end
             return vSnap, tSnapPart
         end
-        local bOk, tPart, vHit = pcall(function()
-            local vDown = vTarget - vTarget:WithY(vTarget:GetY() + 1) -- (0, -1, 0)
-            return tRealVolumes:GetNavPartFromRay(vTarget, vDown)
-        end)
-        if bOk and vHit ~= nil and tPart ~= nil then
-            return vTarget:WithY(vHit:GetY()), tPart
+
+        -- 3. Walking: don't let the snap jump you to another floor.
+        if tStep.bGround and vSnap ~= nil and tStep.vCurrent ~= nil
+            and Collision.IsFloorJump(tStep.vCurrent:GetY(), vSnap:GetY()) then
+            return tRealVolumes:SnapPositionToNavPart(tStep.vCurrent, ...)
         end
         return vSnap, tSnapPart
     end
@@ -162,28 +191,38 @@ function Movement.PatchCamera(tModule)
 
     local fnWASD = tModule.AdvanceVisitorWASD
     tModule.AdvanceVisitorWASD = function(_tData, _tWorldAPIs, ...)
-        local bAir = Movement.bFreeAirMovement
-            and type(_tData) == "table"
+        local bUsable = type(_tData) == "table"
             and type(_tData.tVisitorData) == "table"
-            and _tData.tVisitorData.sState == "Air"
             and type(_tWorldAPIs) == "table"
             and _tWorldAPIs.volumes ~= nil
-        if not bAir then
-            if Movement.bFreeAirMovement and type(_tData) == "table" and type(_tData.tVisitorData) == "table"
-                and _tData.tVisitorData.sState == "Air" then
-                sAirStatus = "can't reach world (" .. type(_tWorldAPIs) .. ")"
-            end
+        if not bUsable or Movement.bStepHookFailed then
             return fnWASD(_tData, _tWorldAPIs, ...)
         end
-        sAirStatus = "used"
+        local tV = _tData.tVisitorData
+        local tStep = {
+            bAir = Movement.bFreeAirMovement and tV.sState == "Air",
+            bGround = tV.sState == "Ground",
+        }
+        sAirStatus = tStep.bAir and "used" or sAirStatus
+        -- Where the game will move you from (same sum the game makes).
+        pcall(function()
+            local vCurrent = _tData.tFinal.vCameraPos + _tData.tDelta.vDisplace
+            tStep.vCurrent = vCurrent
+            local nFeetY = tV.nFeetY
+            if type(nFeetY) ~= "number" then
+                nFeetY = vCurrent:GetY()
+            end
+            tStep.vFeet = vCurrent:WithY(nFeetY)
+        end)
         local tRealVolumes = _tWorldAPIs.volumes
-        _tWorldAPIs.volumes = MakeAirVolumes(tRealVolumes)
+        _tWorldAPIs.volumes = MakeStepVolumes(tRealVolumes, _tWorldAPIs, tStep)
         local bOk, sErr = pcall(fnWASD, _tData, _tWorldAPIs, ...)
         _tWorldAPIs.volumes = tRealVolumes
         if not bOk then
-            -- Something in our air movement failed: turn it off and carry on normally.
-            Movement.bFreeAirMovement = false
+            -- Something in our step code failed: turn it off and carry on normally.
+            Movement.bStepHookFailed = true
             sAirStatus = "failed: " .. tostring(sErr)
+            Collision.NoteError(sErr)
             return fnWASD(_tData, _tWorldAPIs, ...)
         end
     end
@@ -212,8 +251,14 @@ function Movement.GetReadout()
         if type(tV.nFeetY) == "number" and type(tV.nTargetFloorY) == "number" then
             sFloor = string.format("%.1f m", math.max(0, tV.nFeetY - tV.nTargetFloorY))
         end
-        local sAir = "free jumps " .. sAirStatus
-        return string.format("FP test: %s | %s | above floor %s | %s", sState, sMode, sFloor, sAir)
+        local sExtra = ""
+        if Movement.fnExtraReadout ~= nil then
+            local bOkX, sX = pcall(Movement.fnExtraReadout)
+            if bOkX and sX ~= nil then
+                sExtra = " | " .. sX
+            end
+        end
+        return string.format("FP test: %s | %s | above floor %s%s", sState, sMode, sFloor, sExtra)
     end)
     if bOk then
         return sText

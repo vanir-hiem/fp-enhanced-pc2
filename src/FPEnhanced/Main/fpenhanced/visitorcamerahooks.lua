@@ -33,10 +33,30 @@ local pcall = global.pcall
 local require = global.require
 local tostring = global.tostring
 local type = global.type
+local math = global.math
 
 local logger = require("forgeutils.logger").Get("FPEnhanced.VisitorCamera", "INFO")
 local Movement = require("fpenhanced.movement")
 local Doors = require("fpenhanced.doors")
+local Collision = require("fpenhanced.collision")
+local Footsteps = require("fpenhanced.footsteps")
+local Actions = require("fpenhanced.actions")
+local Props = require("fpenhanced.props")
+local Settings = require("fpenhanced.settings")
+
+Collision.fnIsOpenDoor = Doors.IsPassableDoorEntity
+Footsteps.fnIsBusy = Actions.IsBusy
+Footsteps.fnHeightOverride = Actions.HeightOverride
+Doors.tExtra = Props
+Props.fnPartIDForEntity = Doors.PartIDForEntity
+Movement.fnExtraReadout = function()
+    local s = Collision.GetReadout() .. " | " .. Footsteps.GetReadout() .. " | " .. Settings.GetReadout()
+    local sAction = Actions.GetReadout()
+    if sAction ~= nil then
+        s = s .. " | " .. sAction
+    end
+    return s
+end
 
 local UI_MODULE = "Editors.Cameras.VisitorCameraUIMode"
 local CAMERA_MODULE = "Components.Cameras.VisitorCamera"
@@ -44,12 +64,30 @@ local REPORT_MODULE = "Components.UI.DataStore.ParkOpenCloseDatastoreUIContext"
 local TARGET_MODULE = "Helpers.VisitorCameraTargetUtils"
 
 local Hooks = {}
+Settings.tHooks = Hooks
 
 -- Settings (will move to an options file later)
 Hooks.bBlockRightClickExit = true
 Hooks.bExitAtCurrentPosition = true
-Hooks.bShowTestMarker = false -- release: no on-screen test messages
-Hooks.sMarker = "FPEnhanced active (1.0)"
+Hooks.bShowTestMarker = false -- release: false (no on-screen test messages)
+Hooks.sMarker = "FPEnhanced 2.0"
+
+-- The first time you enter first person after loading a park, start at
+-- the park entrance (the game's own Camera.Visitor.SpawnAtParkEntrance
+-- option, which VisitorCamera.Init checks). Later entries start where you
+-- point, as normal.
+Hooks.bStartAtEntranceFirstTime = true
+local bFirstEntry = true
+
+local function SetSpawnAtEntrance(bOn)
+    pcall(function()
+        ---@diagnostic disable-next-line: undefined-field
+        local tTweak = api.debug.GetDebugTweakable("Camera.Visitor.SpawnAtParkEntrance")
+        if tTweak ~= nil and tTweak.SetValue ~= nil then
+            tTweak:SetValue(bOn)
+        end
+    end)
+end
 
 -- A second right-click within this many frames always lets you out
 -- (safety hatch for any game window that needs the mouse).
@@ -62,10 +100,17 @@ local nFrame = 0
 local nLastRightClickFrame = -1000
 local nMarkerFrames = 0
 local sMarkerText = nil
+local bMarkerAlways = false
 
-local function SetMarker(sText, nFrames)
+-- bAlways: show even in release builds (settings line).
+local function SetMarker(sText, nFrames, bAlways)
     sMarkerText = sText
     nMarkerFrames = nFrames
+    bMarkerAlways = bAlways == true
+end
+
+Settings.fnShow = function(sText, nSeconds)
+    SetMarker(sText, math.floor(nSeconds * 60), true)
 end
 
 Doors.fnNotify = function(sText)
@@ -101,6 +146,10 @@ local function PatchUIMode(tModule)
 
     -- Esc / right-click / gamepad B all arrive here from the EscapeHandler.
     tModule.TryHandleEscape = function(self, tInfo, ...)
+        if type(tInfo) == "table" and tInfo.bIsMouseRightClick == true and Actions.IsSeated() then
+            Actions.StandUp()
+            return true
+        end
         if ShouldBlock(tInfo) then
             SetMarker("FPEnhanced: right-click exit blocked. Esc or double right-click to leave.", 150)
             return true -- "handled": the game does nothing else
@@ -127,6 +176,11 @@ local function PatchUIMode(tModule)
     tModule.TransitionIn = function(self, ...)
         pcall(Movement.Apply)
         Doors.ResetCache()
+        Collision.Reset()
+        pcall(Footsteps.StopSound)
+        Footsteps.Reset()
+        Actions.Reset()
+        Props.ResetCache()
         bReportOpen = false
         local result = fnTransitionIn(self, ...)
         SetMarker(Hooks.sMarker .. ", " .. Movement.sLastResult, 240)
@@ -137,7 +191,7 @@ local function PatchUIMode(tModule)
     tModule.UpdateTooltip = function(self, tTarget, tTestResult, ...)
         nFrame = nFrame + 1
         local sText = nil
-        if Hooks.bShowTestMarker and nMarkerFrames > 0 then
+        if (Hooks.bShowTestMarker or bMarkerAlways) and nMarkerFrames > 0 then
             nMarkerFrames = nMarkerFrames - 1
             sText = sMarkerText
         else
@@ -162,12 +216,61 @@ end
 
 local function PatchCamera(tModule)
     local fnExit = tModule.Exit
+    local fnInit = tModule.Init
+    tModule.Init = function(...)
+        local bEntrance = bFirstEntry and Hooks.bStartAtEntranceFirstTime
+        bFirstEntry = false
+        if bEntrance then
+            SetSpawnAtEntrance(true)
+        end
+        local bOk, result = pcall(fnInit, ...)
+        if bEntrance then
+            SetSpawnAtEntrance(false)
+        end
+        if not bOk then
+            global.error(result, 0)
+        end
+        return result
+    end
     Movement.PatchCamera(tModule)
+    Footsteps.PatchCamera(tModule)
+
+    -- Outer layer on the movement step: settings keys, then sitting and
+    -- climbing (which replace normal walking while they run).
+    local fnWASD = tModule.AdvanceVisitorWASD
+    tModule.AdvanceVisitorWASD = function(_tData, _tWorldAPIs, _nDeltaTime, ...)
+        Props.tCameraData = _tData
+        Props.tCameraAPIs = _tWorldAPIs
+        if type(_tWorldAPIs) == "table" then
+            pcall(Settings.Poll, _tWorldAPIs.InputManager, _nDeltaTime)
+        end
+        local bOk, bHandled = pcall(Actions.StepMovement, _tData, _tWorldAPIs, _nDeltaTime)
+        if bOk and bHandled then
+            return
+        end
+        if not bOk then
+            Actions.Reset()
+            SetMarker("FPEnhanced: action error " .. tostring(bHandled), 300)
+        end
+        return fnWASD(_tData, _tWorldAPIs, _nDeltaTime, ...)
+    end
+
+    local fnFeet = tModule.AdvanceFeet
+    tModule.AdvanceFeet = function(_tData, ...)
+        local bOk, bHandled = pcall(Actions.StepFeet, _tData)
+        if bOk and bHandled then
+            return
+        end
+        return fnFeet(_tData, ...)
+    end
 
     -- Remember where we stood, so the next camera starts there
     -- (same thing the game's free-look camera does on exit).
     tModule.Exit = function(tModeData, ...)
         Movement.ForgetCamera()
+        pcall(Footsteps.StopSound)
+        pcall(Settings.Release)
+        Actions.Reset()
         local result = fnExit(tModeData, ...)
         if Hooks.bExitAtCurrentPosition then
             local bOk, sErr = pcall(function()
@@ -225,6 +328,9 @@ end
 
 -- Safe to call many times. Patches each module once.
 function Hooks.Apply(sWhere)
+    if sWhere == "park init" then
+        bFirstEntry = true
+    end
     local bUI = ApplyOne(UI_MODULE, PatchUIMode, sWhere)
     local bCam = ApplyOne(CAMERA_MODULE, PatchCamera, sWhere)
     ApplyOne(REPORT_MODULE, PatchReport, sWhere)

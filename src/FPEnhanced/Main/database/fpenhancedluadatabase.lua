@@ -26,7 +26,7 @@ function FPEnhancedLuaDatabase.AddContentToCall(_tContentToCall)
 end
 
 -- Version, shown under the game version text on the start screen.
-FPEnhancedLuaDatabase.sBuild = "1.0"
+FPEnhancedLuaDatabase.sBuild = "2.0"
 
 function FPEnhancedLuaDatabase.Init()
     logger:Info("FPEnhanced Init() ", FPEnhancedLuaDatabase.sBuild)

@@ -135,6 +135,29 @@ function Doors.GetState(tWorldAPIs, nPartID)
     return tState
 end
 
+-- For wall collision: is this physics entity part of a door you can walk
+-- through right now? Doors set to Open, Loop or "open for X seconds" let
+-- you through; Closed doors and "On trigger only" doors stay solid.
+function Doors.IsPassableDoorEntity(_tCameraAPIs, nEntityID)
+    if nEntityID == nil then
+        return false
+    end
+    local tWorldAPIs = api.world.GetWorldAPIs()
+    if tWorldAPIs == nil or tWorldAPIs.sequence == nil or tWorldAPIs.placement == nil then
+        return false
+    end
+    local sequence = tWorldAPIs.sequence
+    local nPartID = PartIDForEntity(tWorldAPIs, nEntityID)
+    if nPartID == nil or GetUIMode(sequence, nPartID) ~= sequence.TriggerUIMode_Door then
+        return false
+    end
+    local tState = Doors.GetState(tWorldAPIs, nPartID)
+    if tState.bLocked or tState.nType == nil then
+        return false
+    end
+    return tState.nType ~= sequence.TriggerType_Closed
+end
+
 local function GetXYZ(v)
     return v:GetX(), v:GetY(), v:GetZ()
 end
@@ -267,7 +290,24 @@ function Doors.TriggerInteraction(tTarget, tTestResult, tWorldAPIs)
     return {}
 end
 
--- Wrap the game's interaction helpers so doors join rides and sequencers.
+-- Other things you can use (seats, ladders): set by visitorcamerahooks to
+-- fpenhanced.props. Same functions as Doors: Find, IsOurs, TestInteraction,
+-- GetInteractionString, TriggerInteraction.
+Doors.tExtra = nil
+
+-- Which of our providers owns this target (Doors, the extra one, or nil)?
+local function Owner(tTarget)
+    if Doors.IsOurs(tTarget) then
+        return Doors
+    end
+    if Doors.tExtra ~= nil and Doors.tExtra.IsOurs(tTarget) then
+        return Doors.tExtra
+    end
+    return nil
+end
+
+-- Wrap the game's interaction helpers so doors (and seats, ladders) join
+-- rides and sequencers.
 function Doors.PatchTargetUtils(tModule)
     local fnFind = tModule.FindInteractionTarget
     local fnTest = tModule.TestInteraction
@@ -280,30 +320,44 @@ function Doors.PatchTargetUtils(tModule)
         local bOk, tDoor = pcall(Doors.Find, vCameraPos, vForwards, tWorldAPIs)
         if bOk and tDoor ~= nil then
             if tTarget == nil then
-                return tDoor
+                tTarget = tDoor
+            elseif tDoor.sType == Doors.TARGET and tDoor.nDistanceSq < (tTarget.nDistanceSq or 1e9) then
+                -- A ride gate or sequencer wins unless a real door is clearly closer.
+                tTarget = tDoor
             end
-            -- A ride gate or sequencer wins unless a real door is clearly closer.
-            if tDoor.sType == Doors.TARGET and tDoor.nDistanceSq < (tTarget.nDistanceSq or 1e9) then
-                return tDoor
+        end
+        if Doors.tExtra ~= nil then
+            local bOkX, tProp = pcall(Doors.tExtra.Find, vCameraPos, vForwards, tWorldAPIs)
+            if bOkX and tProp ~= nil then
+                if tProp.sKind == "stand" or tTarget == nil
+                    or tProp.nDistanceSq < (tTarget.nDistanceSq or 1e9) then
+                    tTarget = tProp
+                end
             end
         end
         return tTarget
     end
 
     tModule.TestInteraction = function(tTarget, tWorldAPIs, ...)
-        if Doors.IsOurs(tTarget) then
-            local bOk, tResult = pcall(Doors.TestInteraction, tTarget, tWorldAPIs)
+        local tOwner = Owner(tTarget)
+        if tOwner ~= nil then
+            local bOk, tResult = pcall(tOwner.TestInteraction, tTarget, tWorldAPIs)
             if bOk then
                 return tResult
             end
+            Notify("FPEnhanced: " .. tostring(tResult))
             return nil
         end
         return fnTest(tTarget, tWorldAPIs, ...)
     end
 
     tModule.GetInteractionString = function(tTarget, tTestResult, tWorldAPIs, ...)
-        if Doors.IsOurs(tTarget) then
-            local bOk, sText = pcall(Doors.GetInteractionString, tTarget, tTestResult, tWorldAPIs)
+        local tOwner = Owner(tTarget)
+        if tOwner ~= nil then
+            if tTestResult == nil then
+                return nil
+            end
+            local bOk, sText = pcall(tOwner.GetInteractionString, tTarget, tTestResult, tWorldAPIs)
             if bOk then
                 return sText
             end
@@ -313,23 +367,30 @@ function Doors.PatchTargetUtils(tModule)
     end
 
     tModule.GetBlockerString = function(tTarget, tTestResult, tWorldAPIs, ...)
-        if Doors.IsOurs(tTarget) then
+        if Owner(tTarget) ~= nil then
             return nil
         end
         return fnBlocker(tTarget, tTestResult, tWorldAPIs, ...)
     end
 
     tModule.TriggerInteraction = function(tTarget, tTestResult, tWorldAPIs, ...)
-        if Doors.IsOurs(tTarget) then
-            local bOk, tResult = pcall(Doors.TriggerInteraction, tTarget, tTestResult, tWorldAPIs)
+        local tOwner = Owner(tTarget)
+        if tOwner ~= nil then
+            if tTestResult == nil then
+                return nil
+            end
+            local bOk, tResult = pcall(tOwner.TriggerInteraction, tTarget, tTestResult, tWorldAPIs)
             if bOk then
                 return tResult
             end
-            Notify("FPEnhanced: door error: " .. tostring(tResult))
+            Notify("FPEnhanced: error: " .. tostring(tResult))
             return nil
         end
         return fnTrigger(tTarget, tTestResult, tWorldAPIs, ...)
     end
 end
+
+-- Exposed for props.lua.
+Doors.PartIDForEntity = PartIDForEntity
 
 return Doors
